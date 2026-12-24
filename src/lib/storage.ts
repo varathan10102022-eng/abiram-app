@@ -5,19 +5,30 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { Readable } from "node:stream";
 import path from "node:path";
 import sharp from "sharp";
-import { del, head, list, put } from "@vercel/blob";
+import {
+  S3Client,
+  PutObjectCommand,
+  DeleteObjectCommand,
+  ListObjectsV2Command,
+  HeadObjectCommand,
+  GetObjectCommand,
+} from "@aws-sdk/client-s3";
 
 /**
  * Where uploaded photos live. Paths look like "products/2026/11/<uuid>.webp" and the database
  * stores them as "/media/<path>", served by /media/[...path] — so switching storage never
  * touches product data.
  * - Locally: ./uploads (git-ignored).
- * - On Vercel: Vercel Blob, whenever BLOB_READ_WRITE_TOKEN is set. The same paths are used.
+ * - On AWS: private S3 bucket, when S3_BUCKET_NAME is set. The same paths are used.
  */
 export const UPLOAD_ROOT = path.join(process.cwd(), "uploads");
 
-/** True when photos are stored in Vercel Blob instead of ./uploads. */
-export const usesCloudStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+/** True when photos are stored in AWS S3 instead of ./uploads. */
+const S3_BUCKET = process.env.S3_BUCKET_NAME ?? "abirami-furnitures-media-266031317513";
+const S3_REGION = process.env.AWS_REGION ?? "ap-south-1";
+const s3 = new S3Client({ region: S3_REGION });
+
+export const usesCloudStorage = () => Boolean(process.env.S3_BUCKET_NAME);
 
 export const MAX_UPLOAD_BYTES = 30 * 1024 * 1024; // full-resolution camera photos
 export const MIN_PHOTO_SIDE = 600; // px, shortest side after rotation
@@ -106,8 +117,14 @@ async function compressOriginal(input: Buffer, format: string, longSide: number)
 
 async function writeUpload(rel: string, data: Buffer, contentType: string) {
   if (usesCloudStorage()) {
-    // File names are random UUIDs and never change, so they can be cached for a year.
-    await put(rel, data, { access: "public", addRandomSuffix: false, contentType, cacheControlMaxAge: 31_536_000 });
+    // Store objects privately in S3; the application serves them through /media/.
+    await s3.send(new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: rel,
+      Body: data,
+      ContentType: contentType,
+      CacheControl: "public, max-age=31536000, immutable",
+    }));
     return;
   }
   const abs = path.join(UPLOAD_ROOT, rel);
@@ -120,7 +137,11 @@ export async function deleteUploads(rels: string[]) {
   const safe = [...new Set(rels)].filter((r) => /^[\w./-]+$/.test(r) && !r.split("/").includes(".."));
   if (safe.length === 0) return;
   if (usesCloudStorage()) {
-    await del(safe);
+    await Promise.all(
+      safe.map((Key) =>
+        s3.send(new DeleteObjectCommand({ Bucket: S3_BUCKET, Key }))
+      ),
+    );
     return;
   }
   await Promise.all(
@@ -135,12 +156,18 @@ export async function deleteUploads(rels: string[]) {
 export async function listUploads(): Promise<Map<string, number>> {
   const files = new Map<string, number>();
   if (usesCloudStorage()) {
-    let cursor: string | undefined;
+    let ContinuationToken: string | undefined;
     do {
-      const page = await list({ cursor, limit: 1000 });
-      for (const b of page.blobs) files.set(b.pathname, b.size);
-      cursor = page.hasMore ? page.cursor : undefined;
-    } while (cursor);
+      const page = await s3.send(new ListObjectsV2Command({
+        Bucket: S3_BUCKET,
+        ContinuationToken,
+        MaxKeys: 1000,
+      }));
+      for (const obj of page.Contents ?? []) {
+        if (obj.Key && obj.Size !== undefined) files.set(obj.Key, obj.Size);
+      }
+      ContinuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (ContinuationToken);
     return files;
   }
   const entries = await readdir(UPLOAD_ROOT, { recursive: true, withFileTypes: true }).catch(() => []);
@@ -157,7 +184,10 @@ export async function uploadSizes(rels: string[]): Promise<Map<string, number>> 
   const sizes = await Promise.all(
     [...new Set(rels)].map(async (rel) => {
       try {
-        if (usesCloudStorage()) return [rel, (await head(rel)).size] as const;
+        if (usesCloudStorage()) {
+          const result = await s3.send(new HeadObjectCommand({ Bucket: S3_BUCKET, Key: rel }));
+          return result.ContentLength !== undefined ? ([rel, result.ContentLength] as const) : null;
+        }
         const abs = path.resolve(UPLOAD_ROOT, rel);
         return abs.startsWith(UPLOAD_ROOT + path.sep) ? ([rel, (await stat(abs)).size] as const) : null;
       } catch {
@@ -170,12 +200,18 @@ export async function uploadSizes(rels: string[]): Promise<Map<string, number>> 
 
 /** Opens a stored file as a web stream (for zipping large originals without loading them all). */
 export async function openUpload(rel: string): Promise<{ stream: ReadableStream<Uint8Array>; size: number } | null> {
+  if (!isSafeUploadPath(rel)) return null;
   if (usesCloudStorage()) {
-    const url = await cloudUrl(rel);
-    if (!url) return null;
-    const res = await fetch(url);
-    if (!res.ok || !res.body) return null;
-    return { stream: res.body, size: Number(res.headers.get("content-length") ?? 0) };
+    try {
+      const result = await s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: rel }));
+      if (!result.Body) return null;
+      return {
+        stream: result.Body.transformToWebStream() as ReadableStream<Uint8Array>,
+        size: result.ContentLength ?? 0,
+      };
+    } catch {
+      return null;
+    }
   }
   const abs = path.resolve(UPLOAD_ROOT, rel);
   if (!abs.startsWith(UPLOAD_ROOT + path.sep)) return null;
@@ -195,27 +231,32 @@ export async function openAsJpeg(rel: string): Promise<Buffer | null> {
   return sharp(photo).flatten({ background: "#ffffff" }).jpeg({ quality: 95, chromaSubsampling: "4:4:4" }).toBuffer();
 }
 
+function isSafeUploadPath(rel: string): boolean {
+  return (
+    rel.length > 0 &&
+    /^[\w./-]+$/.test(rel) &&
+    !rel.split("/").some((segment) => segment === "." || segment === ".." || segment === "")
+  );
+}
+
 export function mediaUrl(relPath: string) {
   return `/media/${relPath}`;
 }
 
-/** Public address of a file in Vercel Blob, or null when it isn't there. */
-async function cloudUrl(rel: string) {
-  if (!/^[\w./-]+$/.test(rel) || rel.split("/").includes("..")) return null;
-  try {
-    return (await head(rel)).url;
-  } catch {
-    return null;
-  }
-}
-
 /** Reads a public photo; null when it is missing, outside the uploads, or a seller's original. */
 export async function readPhoto(segments: string[]): Promise<Buffer | null> {
+  if (segments.length === 0 || !segments.every((segment) => isSafeUploadPath(segment) && !segment.includes("/"))) return null;
   if (segments[0] === ORIGINALS_DIR) return null; // originals are only downloadable by catalog staff
   if (usesCloudStorage()) {
-    const url = await cloudUrl(segments.join("/"));
-    const res = url ? await fetch(url) : null;
-    return res?.ok ? Buffer.from(await res.arrayBuffer()) : null;
+    try {
+      const result = await s3.send(new GetObjectCommand({
+        Bucket: S3_BUCKET,
+        Key: segments.join("/"),
+      }));
+      return result.Body ? Buffer.from(await result.Body.transformToByteArray()) : null;
+    } catch {
+      return null;
+    }
   }
   const abs = path.resolve(UPLOAD_ROOT, ...segments);
   if (!abs.startsWith(UPLOAD_ROOT + path.sep)) return null;
