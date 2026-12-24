@@ -1,0 +1,130 @@
+@import "tailwindcss";
+
+/* Abirami Home Furniture — colours taken from the logo: maroon name, bronze-gold mark, cream paper. */
+:root {
+  --background: #f7f2ec;
+  --foreground: #2b1a12;
+  --surface: #fffdfa;
+  --muted: #74645a;
+  --border: #e9ded2;
+  --brand: #7a2806; /* maroon: buttons, links, headings */
+  --brand-strong: #5c1e04;
+  --brand-soft: #f4e8dc;
+  --accent: #b3814a; /* bronze gold: the logo mark, lines, decoration */
+  --accent-strong: #8a5f2f; /* gold dark enough for small text */
+  --accent-soft: #efe2d0;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-brand: var(--brand);
+  --color-brand-strong: var(--brand-strong);
+  --color-brand-soft: var(--brand-soft);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-soft: var(--accent-soft);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--brand-strong);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Shop cards: a soft maroon-tinted shadow that lifts, with a gold edge, on hover. */
+.card-shadow {
+  box-shadow:
+    0 1px 2px rgb(122 40 6 / 0.05),
+    0 10px 24px -14px rgb(122 40 6 / 0.28);
+  transition:
+    transform 0.35s cubic-bezier(0.2, 0.7, 0.2, 1),
+    box-shadow 0.35s ease,
+    border-color 0.35s ease;
+}
+@media (hover: hover) {
+  .card-shadow:hover {
+    transform: translateY(-5px);
+    border-color: var(--accent);
+    box-shadow:
+      0 2px 4px rgb(122 40 6 / 0.06),
+      0 24px 40px -18px rgb(122 40 6 / 0.42);
+  }
+}
+
+/* Scroll-in animation (see components/shop/reveal.tsx). Only hides content when scripts run. */
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .reveal {
+    opacity: 0;
+    transform: translateY(28px) scale(0.97);
+    transition:
+      opacity 0.7s ease,
+      transform 0.7s cubic-bezier(0.2, 0.7, 0.2, 1);
+    transition-delay: calc(var(--i, 0) * 90ms);
+  }
+  .reveal[data-shown] {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Phones: 16px form text stops iPhones from zooming in when a field is tapped. */
+@media (max-width: 767px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="file"]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+  @page sheet {
+    size: A4 landscape;
+    margin: 10mm;
+  }
+  .print-landscape {
+    page: sheet;
+  }
+  /* The full-screen height is for the screen; on paper it adds a blank last page in Safari. */
+  html {
+    height: auto;
+  }
+  body {
+    display: block;
+    min-height: 0;
+    background: #fff;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
+
+/* Sellers on phones: room for the bottom tab bar; bottom action bars sit just above it. */
+@media (max-width: 767.98px) {
+  html.has-tabbar {
+    --tabbar-h: calc(4rem + env(safe-area-inset-bottom));
+  }
+  html.has-tabbar body {
+    padding-bottom: var(--tabbar-h);
+  }
+}

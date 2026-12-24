@@ -1,0 +1,1294 @@
+// Furniture Manufacturer & Retailer — Shop Management System
+// See docs/ for the workflows this schema is built from.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── Users & access ───────────────────────────
+
+enum Role {
+  CUSTOMER
+  SELLER
+  CATALOG_ADMIN
+  MASTER_ADMIN
+  PRODUCTION
+  ACCOUNTANT // all showrooms' bills and payments; records payments; marks attendance
+}
+
+enum AccountStatus {
+  PENDING // waiting for master admin approval (staff)
+  ACTIVE
+  SUSPENDED
+}
+
+model Branch {
+  id               String   @id @default(cuid())
+  name             String
+  city             String
+  address          String
+  phone            String?
+  hours            String? // opening hours as shown to customers, e.g. "Mon–Sat 9:30 am – 8:30 pm"
+  mapUrl           String? // Google Maps link; when empty the site searches the address
+  // Attendance: staff mark present only within attendanceRadius metres of this point.
+  latitude         Float?
+  longitude        Float?
+  attendanceRadius Int      @default(150)
+  workStart        String? // "09:30" (Indian time); later check-ins are marked Late
+  invoiceCode      String?  @unique // short letters starting this showroom's invoice numbers, e.g. "ONG" → ONG-2026-00001
+  /// false = opening soon: hidden from customers, the stock sheet and transfers until the owner opens it
+  opened           Boolean  @default(true)
+  createdAt        DateTime @default(now())
+
+  staff          User[]
+  stock          Stock[]
+  quotations     Quotation[]
+  bookings       Booking[]
+  enquiries      Enquiry[]
+  stockMovements StockMovement[]
+  stockCounts    StockCount[]
+  challansOut    DeliveryChallan[] @relation("ChallanFrom")
+  challansIn     DeliveryChallan[] @relation("ChallanTo")
+  webOrders      WebOrder[]
+  attendances    Attendance[]
+  purchaseBills  PurchaseBill[]
+  customOrders CustomOrder[]
+}
+
+model User {
+  id          String        @id @default(cuid())
+  name        String
+  mobile      String        @unique // 10-digit Indian mobile number
+  email       String?       @unique
+  role        Role
+  status      AccountStatus @default(PENDING)
+  branchId    String?
+  branch      Branch?       @relation(fields: [branchId], references: [id])
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  lastLoginAt DateTime?
+
+  // Hosted trial sign-in (OTP_MODE="code"): a personal access code instead of an SMS OTP.
+  accessCodeHash     String? // scrypt hash; set by scripts/issue-access-codes.ts
+  passwordHash       String? // staff password set by the master admin (Admin → Staff); scrypt hash
+  // Attendance can only be marked from this phone (a random id kept in a cookie on it).
+  // One phone belongs to one person; the master admin resets it when someone changes phones.
+  attendanceDeviceId String?   @unique
+  failedLogins       Int       @default(0)
+  lockedUntil        DateTime?
+  // Working hours set by the master admin ("09:30" / "21:00", Indian time). Check-ins after workStart are Late;
+  // leaving before workEnd shows "Left early". Empty workStart = the showroom's start time is used.
+  workStart          String?
+  workEnd            String?
+  // Weekly allowance: rupees for every day present in the week (Sunday to Saturday), paid on Saturday.
+  // Empty = "not applicable". See AllowancePayout and /accounts/allowance.
+  dailyAllowance     Int?
+
+  customer          Customer?
+  submittedProducts Product[]         @relation("ProductSubmitter")
+  reviewedProducts  Product[]         @relation("ProductReviewer")
+  quotations        Quotation[]
+  bookings          Booking[]
+  productionOrders  ProductionOrder[]
+  resourceRequests  ResourceRequest[]
+  notifications     Notification[]
+  mediaUploads      MediaUpload[]
+  stockMovements    StockMovement[]
+  challansCreated   DeliveryChallan[] @relation("ChallanCreatedBy")
+  challansReceived  DeliveryChallan[] @relation("ChallanReceivedBy")
+  webOrdersHandled  WebOrder[]        @relation("WebOrderHandledBy")
+  paymentsReceived  Payment[]         @relation("PaymentReceivedBy")
+  enquiriesHandled  Enquiry[]         @relation("EnquiryHandledBy")
+  stockCounts       StockCount[]
+  attendances       Attendance[]
+  cartItems         CartItem[]
+  productViews      ProductView[]
+  purchaseBills     PurchaseBill[]
+  vendorPayments    VendorPayment[]
+  allowances        AllowancePayout[] @relation("AllowanceStaff")
+  allowancesPaid    AllowancePayout[] @relation("AllowancePaidBy")
+  labourAdded       Labour[]          @relation("LabourCreatedBy")
+  labourPaid        LabourPayout[]    @relation("LabourPaidBy")
+  semiFinished      SemiFinishedItem[] @relation("SemiFinishedCreatedBy")
+  semiMoves         SemiFinishedMove[] @relation("SemiFinishedMovedBy")
+  labourAdvances    LabourAdvance[]    @relation("LabourAdvanceBy")
+  labourWork        LabourWork[]       @relation("LabourWorkBy")
+  consumables       ConsumableItem[]   @relation("ConsumableCreatedBy")
+  consumableMoves   ConsumableMove[]   @relation("ConsumableMovedBy")
+  customOrders      CustomOrder[]
+
+  @@index([role, status])
+}
+
+// OTP codes. In OTP_MODE=dummy the code is a fixed value (DUMMY_OTP)
+// stored here instead of being sent by SMS.
+model OtpCode {
+  id         String    @id @default(cuid())
+  mobile     String
+  code       String
+  expiresAt  DateTime
+  consumedAt DateTime?
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now())
+
+  @@index([mobile, createdAt])
+}
+
+// ─────────────────────────── Customers & leads ───────────────────────────
+
+model Customer {
+  id           String   @id @default(cuid())
+  name         String
+  mobile       String   @unique
+  email        String?
+  address      String?
+  city         String?
+  area         String? // nearby location / landmark, given at website sign-up
+  isRestricted Boolean  @default(false)
+  userId       String?  @unique // set when the customer logs in on the website
+  user         User?    @relation(fields: [userId], references: [id])
+  createdAt    DateTime @default(now())
+
+  enquiries  Enquiry[]
+  quotations Quotation[]
+  bookings   Booking[]
+  webOrders  WebOrder[]
+}
+
+enum EnquiryChannel {
+  WEBSITE
+  WHATSAPP
+  INSTAGRAM
+  SHOWROOM
+}
+
+enum EnquiryStatus {
+  NEW
+  CONTACTED
+  QUOTED
+  CONVERTED
+  CLOSED
+}
+
+/// Where a lead came from on the website.
+enum EnquirySource {
+  GENERAL
+  OFFER_POPUP // "Unlock offers" pop-up on the shop
+  SHOWROOM_VISIT // "Book a visit" on the showrooms page
+}
+
+model Enquiry {
+  id          String         @id @default(cuid())
+  customerId  String?
+  customer    Customer?      @relation(fields: [customerId], references: [id])
+  guestName   String?
+  guestMobile String?
+  productId   String?
+  product     Product?       @relation(fields: [productId], references: [id])
+  branchId    String?
+  branch      Branch?        @relation(fields: [branchId], references: [id])
+  channel     EnquiryChannel
+  source      EnquirySource  @default(GENERAL)
+  visitDate   DateTime?      @db.Date // showroom visit: the day the customer plans to come
+  visitSlot   String? // showroom visit: Morning / Afternoon / Evening
+  message     String?
+  status      EnquiryStatus  @default(NEW)
+  staffNote   String?
+  handledById String?
+  handledBy   User?          @relation("EnquiryHandledBy", fields: [handledById], references: [id])
+  handledAt   DateTime?
+  createdAt   DateTime       @default(now())
+
+  @@index([branchId, status])
+}
+
+// ─────────────────────────── Catalog ───────────────────────────
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  slug      String    @unique
+  room      String? // room slug from src/lib/rooms.ts; null = "More"
+  imageUrl  String?
+  sortOrder Int       @default(0)
+  products  Product[]
+  pieceRates PieceRate[]
+  subcategories Subcategory[]
+  customOrders  CustomOrder[]
+}
+
+// Sizes a seller picks from for a custom order, e.g. Sofas: 3 seater, L shape. Edited by the master admin.
+model Subcategory {
+  id         String   @id @default(cuid())
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name       String
+  sortOrder  Int      @default(0)
+
+  @@unique([categoryId, name])
+}
+
+enum ProductStatus {
+  DRAFT
+  PENDING_REVIEW // submitted by seller, waiting for catalog admin
+  RETURNED // catalog admin sent back for corrections
+  PUBLISHED // visible on website and stock list
+  ARCHIVED
+}
+
+/// Set by the master admin on the stock sheet.
+enum Availability {
+  AVAILABLE // normal: on the website and in the seller's store
+  OUT_OF_STOCK // still shown, marked "Out of stock"; can't be ordered or quoted
+  NOT_AVAILABLE // hidden everywhere (the shop's way to remove a product); can be switched back
+}
+
+model Product {
+  id              String        @id @default(cuid())
+  sku             String        @unique
+  name            String // seller's suggested name; catalog admin may edit
+  description     String?
+  categoryId      String
+  category        Category      @relation(fields: [categoryId], references: [id])
+  type            String? // e.g. 3-seater, L-shape, king size
+  size            String? // e.g. 210 x 90 x 85 cm
+  material        String?
+  mrp             Decimal       @db.Decimal(12, 2)
+  sellingPrice    Decimal       @db.Decimal(12, 2) // seller's proposed price / website offer price
+  minSellingPrice Decimal?      @db.Decimal(12, 2) // floor set by master admin for quotations
+  status          ProductStatus @default(DRAFT)
+  availability    Availability  @default(AVAILABLE)
+  // Made in our own workshop: when no piece is in stock, customers can still order it and we make it.
+  // Bought-in products (e.g. imported) can only be ordered while a piece is in stock.
+  madeByUs        Boolean       @default(false)
+  productionDays  Int? // how long making one takes, shown to customers ("about 15 days"); set when madeByUs
+  reviewNote      String?
+  submittedById   String?
+  submittedBy     User?         @relation("ProductSubmitter", fields: [submittedById], references: [id])
+  reviewedById    String?
+  reviewedBy      User?         @relation("ProductReviewer", fields: [reviewedById], references: [id])
+  publishedAt     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  variants         ProductVariant[] // one per colour
+  webOrderItems    WebOrderItem[]
+  stockMovements   StockMovement[]
+  challanItems     DeliveryChallanItem[]
+  images           ProductImage[]
+  stock            Stock[]
+  enquiries        Enquiry[]
+  quotationItems   QuotationItem[]
+  bookingItems     BookingItem[]
+  productionOrders ProductionOrder[]
+  homePicks        HomePick[]
+  views            ProductView[]
+  customOrder      CustomOrder? // set = a private product made for one customer's custom order; never sold in the store
+
+  @@index([status, categoryId])
+  pieceRates PieceRate[]
+}
+
+/// The blocks of the website home page, in the order the master admin sets.
+enum HomeBlockKey {
+  HERO // offer banner carousel
+  CATEGORIES // "Shop by category" photo cards
+  TOP // "Top products" row
+  LOVED // "Most loved" row
+  BROWSE // "Browse all furniture" banner
+  SHOWROOMS // showroom cards
+}
+
+/// Master admin settings for one home page block. Missing rows use the defaults in src/lib/home-blocks.ts.
+model HomeBlock {
+  key        HomeBlockKey @id
+  visible    Boolean      @default(true)
+  sortOrder  Int          @default(0)
+  title      String?
+  subtitle   String?
+  buttonText String?
+  itemCount  Int? // product rows: how many on the home page
+  autoFill   Boolean      @default(true) // product rows: fill empty places automatically
+  updatedAt  DateTime     @updatedAt
+}
+
+/// Home page product rows the master admin fills by hand.
+enum HomeSection {
+  TOP // "Top products"
+  LOVED // "Most loved"
+}
+
+model HomePick {
+  id        String      @id @default(cuid())
+  section   HomeSection
+  productId String
+  product   Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sortOrder Int         @default(0)
+  createdAt DateTime    @default(now())
+
+  @@unique([section, productId])
+  @@index([section, sortOrder])
+}
+
+enum ImageKind {
+  ORIGINAL // uploaded by seller
+  CATALOG // edited by catalog admin (white background)
+}
+
+enum ImageAngle {
+  FRONT // front; the catalog's edited one is the white-background main photo
+  ROOM // room view
+  SIDE // older photos only (now RIGHT / LEFT)
+  RIGHT // right side
+  LEFT // left side
+  BACK
+  ANGLED
+  DETAIL
+  OTHER
+}
+
+/// One colour of a product. Each colour has its own photos and stock.
+model ProductVariant {
+  id              String   @id @default(cuid())
+  productId       String
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku             String   @unique // product SKU + colour suffix, e.g. SOF-0004-BEI
+  colorName       String // e.g. Beige, Walnut brown
+  colorHex        String? // swatch, e.g. #d8c3a5
+  sizeLabel       String   @default("") // e.g. "3 x 6½ ft"; "" when the product has one size
+  // Per-variant price when sizes cost different amounts; null = use the product's price.
+  mrp             Decimal? @db.Decimal(12, 2)
+  sellingPrice    Decimal? @db.Decimal(12, 2)
+  // Lowest rate sellers may give for this colour / size (set on the stock sheet). null = the product's
+  // minimum, else the shop-wide discount limit.
+  minSellingPrice Decimal? @db.Decimal(12, 2)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  images           ProductImage[]
+  stock            Stock[]
+  quotationItems   QuotationItem[]
+  bookingItems     BookingItem[]
+  productionOrders ProductionOrder[]
+  stockMovements   StockMovement[]
+  challanItems     DeliveryChallanItem[]
+  webOrderItems    WebOrderItem[]
+  stockCountItems  StockCountItem[]
+  cartItems        CartItem[]
+
+  @@unique([productId, colorName, sizeLabel])
+}
+
+// ─── Website orders ──────────────────────────────────────────────────────────
+// Placed by visitors from the website cart without logging in. No online payment:
+// the chosen branch calls the customer to confirm, then takes the advance in person.
+
+enum WebOrderStatus {
+  NEW // waiting for the branch to call the customer
+  CONFIRMED // customer confirmed by phone
+  COMPLETED // delivered / handed over
+  CANCELLED
+}
+
+model WebOrder {
+  id          String         @id @default(cuid())
+  orderNo     String         @unique // e.g. WO-2026-00001
+  customerId  String
+  customer    Customer       @relation(fields: [customerId], references: [id])
+  branchId    String
+  branch      Branch         @relation(fields: [branchId], references: [id])
+  // Contact details as entered at checkout (the customer record may change later).
+  name        String
+  mobile      String
+  address     String
+  city        String
+  pincode     String?
+  notes       String?
+  totalAmount Decimal        @db.Decimal(12, 2)
+  status      WebOrderStatus @default(NEW)
+  staffNote   String?
+  handledById String?
+  handledBy   User?          @relation("WebOrderHandledBy", fields: [handledById], references: [id])
+  handledAt   DateTime?
+  createdAt   DateTime       @default(now())
+
+  items WebOrderItem[]
+
+  @@index([branchId, status, createdAt])
+}
+
+model WebOrderItem {
+  id           String          @id @default(cuid())
+  orderId      String
+  order        WebOrder        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId    String
+  product      Product         @relation(fields: [productId], references: [id])
+  variantId    String?
+  variant      ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  // Snapshot at order time.
+  productName  String
+  variantLabel String
+  sku          String
+  quantity     Int
+  unitPrice    Decimal         @db.Decimal(12, 2)
+  fromStock    Int             @default(0) // pieces taken from the branch's stock when ordered; the rest are made to order
+}
+
+model ProductImage {
+  id        String          @id @default(cuid())
+  productId String
+  product   Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId String?
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  uploadId  String?         @unique
+  upload    MediaUpload?    @relation(fields: [uploadId], references: [id])
+  url       String
+  angle     ImageAngle      @default(OTHER)
+  kind      ImageKind       @default(ORIGINAL)
+  isPrimary Boolean         @default(false)
+  sortOrder Int             @default(0)
+  createdAt DateTime        @default(now())
+}
+
+/// A file uploaded by a user. Linked to a ProductImage once the product is saved;
+/// unlinked rows older than a day are leftovers and can be cleaned up.
+model MediaUpload {
+  id                String        @id @default(cuid())
+  userId            String
+  user              User          @relation(fields: [userId], references: [id])
+  path              String        @unique // relative to the uploads/ folder
+  mimeType          String
+  sizeBytes         Int
+  width             Int
+  height            Int
+  originalName      String?
+  // Untouched file as uploaded by the seller (full resolution, for catalog editing).
+  // Kept outside the public /media route; downloaded via the product's originals zip.
+  originalPath      String?       @unique
+  originalMimeType  String?
+  originalSizeBytes Int?
+  originalWidth     Int?
+  originalHeight    Int?
+  createdAt         DateTime      @default(now())
+  productImage      ProductImage?
+  customOrderPhoto  CustomOrderPhoto?
+
+  @@index([userId, createdAt])
+}
+
+/// Quantity of one colour variant at one branch.
+model Stock {
+  id        String         @id @default(cuid())
+  productId String
+  product   Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId String
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  branchId  String
+  branch    Branch         @relation(fields: [branchId], references: [id])
+  quantity  Int            @default(0)
+  updatedAt DateTime       @updatedAt
+
+  @@unique([variantId, branchId])
+  @@index([productId, branchId])
+}
+
+model Offer {
+  id         String    @id @default(cuid())
+  title      String
+  subtitle   String?
+  imageUrl   String?
+  linkUrl    String?
+  buttonText String?
+  isActive   Boolean   @default(true)
+  startsAt   DateTime?
+  endsAt     DateTime?
+  sortOrder  Int       @default(0)
+  createdAt  DateTime  @default(now())
+}
+
+// ─────────────────────────── Sales ───────────────────────────
+
+enum QuotationStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  EXPIRED
+  CANCELLED
+}
+
+model Quotation {
+  id              String          @id @default(cuid())
+  serialNo        String          @unique // e.g. QT-2026-00001
+  customerId      String
+  customer        Customer        @relation(fields: [customerId], references: [id])
+  sellerId        String
+  seller          User            @relation(fields: [sellerId], references: [id])
+  branchId        String
+  branch          Branch          @relation(fields: [branchId], references: [id])
+  validUntil      DateTime // 7 days from creation
+  status          QuotationStatus @default(DRAFT)
+  totalAmount     Decimal         @db.Decimal(12, 2)
+  notes           String?
+  // Proforma invoices keep the customer details as printed (the customer record may change later).
+  customerName    String?
+  customerMobile  String?
+  customerAddress String?
+  pricesEditedAt  DateTime?
+  createdAt       DateTime        @default(now())
+
+  items            QuotationItem[]
+  booking          Booking?
+  productionOrders ProductionOrder[]
+  customOrder      CustomOrder?
+}
+
+model QuotationItem {
+  id             String          @id @default(cuid())
+  quotationId    String
+  quotation      Quotation       @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  productId      String
+  product        Product         @relation(fields: [productId], references: [id])
+  variantId      String?
+  variant        ProductVariant? @relation(fields: [variantId], references: [id])
+  quantity       Int
+  mrp            Decimal         @db.Decimal(12, 2)
+  offerPrice     Decimal         @db.Decimal(12, 2) // per unit; can be edited later. Never below the master admin's limit.
+  originalPrice  Decimal?        @db.Decimal(12, 2) // the rate agreed at checkout — kept for internal calculation
+  // Snapshot for the printed proforma, and how the quantity is fulfilled.
+  productName    String?
+  variantLabel   String?
+  sku            String?
+  fromStock      Int             @default(0) // pieces available at the branch when the proforma was made
+  toProduction   Int             @default(0) // pieces sent to the factory
+  sortOrder      Int             @default(0)
+  // "Can you make it?" — the seller asks production before selling pieces the showroom doesn't have.
+  makeCheck      MakeCheck?
+  makeAskedAt    DateTime?
+  makeAnsweredAt DateTime?
+  makeAnsweredBy String? // production person's name
+  makeDays       Int? // days production needs (on Yes)
+  makeNote       String? // production's note / reason for No
+
+  @@index([makeCheck])
+}
+
+enum MakeCheck {
+  ASKED
+  YES
+  NO
+}
+
+/// Shop-wide pricing rules set by the master admin (one row, id "main").
+model ShopSetting {
+  id                 String   @id @default("main")
+  maxDiscountPercent Int      @default(10) // sellers may sell up to this % below the selling price, unless a product has its own minimum
+  updatedAt          DateTime @updatedAt
+}
+
+/// How a booking came about.
+enum BookingSource {
+  PROFORMA // customer accepted a proforma invoice
+  WALK_IN // sold at the counter
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  CARD
+  BANK_TRANSFER
+  CHEQUE
+}
+
+/// One payment received against a booking (advance, part payment or balance), with a receipt number.
+model Payment {
+  id           String        @id @default(cuid())
+  receiptNo    String        @unique // e.g. RC-2026-00001
+  bookingId    String
+  booking      Booking       @relation(fields: [bookingId], references: [id])
+  amount       Decimal       @db.Decimal(12, 2)
+  method       PaymentMethod
+  reference    String? // UPI transaction id, cheque no., card last 4 …
+  note         String?
+  receivedById String
+  receivedBy   User          @relation("PaymentReceivedBy", fields: [receivedById], references: [id])
+  receivedAt   DateTime      @default(now())
+
+  @@index([bookingId])
+}
+
+enum BookingStatus {
+  CONFIRMED
+  IN_PRODUCTION
+  READY_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+model Booking {
+  id             String        @id @default(cuid())
+  bookingNo      String        @unique // e.g. BK-2026-00001
+  quotationId    String?       @unique
+  quotation      Quotation?    @relation(fields: [quotationId], references: [id])
+  customerId     String
+  customer       Customer      @relation(fields: [customerId], references: [id])
+  sellerId       String
+  seller         User          @relation(fields: [sellerId], references: [id])
+  branchId       String
+  branch         Branch        @relation(fields: [branchId], references: [id])
+  agreedAmount   Decimal       @db.Decimal(12, 2)
+  advancePaid    Decimal       @db.Decimal(12, 2)
+  balanceDue     Decimal       @db.Decimal(12, 2)
+  deliveryDate   DateTime
+  status         BookingStatus @default(CONFIRMED)
+  source         BookingSource @default(PROFORMA)
+  notes          String?
+  handedOverAt   DateTime? // set when the customer takes the goods (counter sale) or on delivery
+  invoiceNo      String?       @unique // e.g. INV-2026-00001, given when payment is received on a quotation
+  gstPercent     Int           @default(0) // 0 = no GST; 18 = 18% GST added on top of the rates (CGST 9% + SGST 9%)
+  pricesEditedAt DateTime?
+  createdAt      DateTime      @default(now())
+
+  payments         Payment[]
+  items            BookingItem[]
+  productionOrders ProductionOrder[]
+  delivery         Delivery?
+}
+
+enum FulfilmentSource {
+  STOCK
+  PRODUCTION
+}
+
+model BookingItem {
+  id            String           @id @default(cuid())
+  bookingId     String
+  booking       Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  productId     String
+  product       Product          @relation(fields: [productId], references: [id])
+  variantId     String?
+  variant       ProductVariant?  @relation(fields: [variantId], references: [id])
+  quantity      Int
+  unitPrice     Decimal          @db.Decimal(12, 2)
+  fulfilment    FulfilmentSource @default(STOCK)
+  // Snapshot at sale time, so the bill never changes if the catalogue does.
+  mrp           Decimal?         @db.Decimal(12, 2)
+  productName   String?
+  variantLabel  String?
+  sku           String?
+  originalPrice Decimal?         @db.Decimal(12, 2) // rate when invoiced — unitPrice may be edited later; this stays
+  fromStock     Int              @default(0) // pieces taken from the showroom's stock when sold
+  toProduction  Int              @default(0) // pieces sent to the factory
+  sortOrder     Int              @default(0)
+}
+
+// ─────────────────────────── Production & delivery ───────────────────────────
+
+enum ProductionStatus {
+  PENDING_ACCEPTANCE
+  ACCEPTED
+  FLAGGED
+  IN_PROGRESS
+  COMPLETED
+}
+
+model ProductionOrder {
+  id           String           @id @default(cuid())
+  orderNo      String           @unique // e.g. PO-2026-00001
+  // Raised from a confirmed booking, or straight from a proforma invoice for out-of-stock items.
+  bookingId    String?
+  booking      Booking?         @relation(fields: [bookingId], references: [id])
+  quotationId  String?
+  quotation    Quotation?       @relation(fields: [quotationId], references: [id])
+  productId    String
+  product      Product          @relation(fields: [productId], references: [id])
+  variantId    String?
+  variant      ProductVariant?  @relation(fields: [variantId], references: [id])
+  quantity     Int
+  specs        String?
+  targetDate   DateTime
+  status       ProductionStatus @default(PENDING_ACCEPTANCE)
+  flagReason   String?
+  progress     Int              @default(0) // 0-100
+  assignedToId String?
+  assignedTo   User?            @relation(fields: [assignedToId], references: [id])
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime         @default(now())
+
+  resourceRequests ResourceRequest[]
+
+  @@index([status, targetDate])
+}
+
+enum CustomOrderStatus {
+  PRODUCTION_REVIEW // waiting for the production in-charge
+  CATALOG_REVIEW // production said yes; waiting for the catalog admin
+  APPROVED // both said yes: sent to the factory, quotation made
+  RETURNED // sent back to the seller to correct
+  CANCELLED
+}
+
+/// A product we don't have yet, made for one customer: the seller enters it, production and then the
+/// catalog admin approve it. On approval it gets a private product, a quotation and a production order,
+/// so the factory and billing screens treat it like any other order.
+model CustomOrder {
+  id              String            @id @default(cuid())
+  orderNo         String            @unique // e.g. CO-2026-00001
+  branchId        String
+  branch          Branch            @relation(fields: [branchId], references: [id])
+  sellerId        String
+  seller          User              @relation(fields: [sellerId], references: [id])
+  customerName    String
+  customerMobile  String
+  customerAddress String?
+  categoryId      String
+  category        Category          @relation(fields: [categoryId], references: [id])
+  size            String // the subcategory picked, or what the seller typed for another size
+  name            String
+  quantity        Int
+  price           Decimal           @db.Decimal(12, 2) // agreed with the customer, per piece
+  notes           String?
+  status          CustomOrderStatus @default(PRODUCTION_REVIEW)
+
+  productionBy   String? // name of the person who approved
+  productionById String?
+  productionAt   DateTime?
+  productionDays Int?
+  productionNote String?
+  catalogBy      String?
+  catalogAt      DateTime?
+  returnedBy     String?
+  returnReason   String?
+
+  productId   String?    @unique
+  product     Product?   @relation(fields: [productId], references: [id])
+  quotationId String?    @unique
+  quotation   Quotation? @relation(fields: [quotationId], references: [id])
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  photos CustomOrderPhoto[]
+
+  @@index([status, createdAt])
+  @@index([branchId, createdAt])
+}
+
+enum CustomPhotoKind {
+  REFERENCE // what the customer wants it to look like
+  MEASUREMENT // the measurement sheet, signed by the customer
+}
+
+model CustomOrderPhoto {
+  id        String          @id @default(cuid())
+  orderId   String
+  order     CustomOrder     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  uploadId  String          @unique
+  upload    MediaUpload     @relation(fields: [uploadId], references: [id])
+  url       String
+  kind      CustomPhotoKind
+  sortOrder Int             @default(0)
+
+  @@index([orderId])
+}
+
+enum ResourceType {
+  WOOD
+  HARDWARE
+  LABOR
+  OTHER
+}
+
+enum ResourceRequestStatus {
+  OPEN
+  FULFILLED
+  REJECTED
+}
+
+model ResourceRequest {
+  id                String                @id @default(cuid())
+  productionOrderId String
+  productionOrder   ProductionOrder       @relation(fields: [productionOrderId], references: [id], onDelete: Cascade)
+  requestedById     String
+  requestedBy       User                  @relation(fields: [requestedById], references: [id])
+  type              ResourceType
+  item              String
+  quantity          String // free text, e.g. "20 cft", "2 carpenters x 3 days"
+  status            ResourceRequestStatus @default(OPEN)
+  adminNote         String?
+  createdAt         DateTime              @default(now())
+}
+
+enum DeliveryStatus {
+  SCHEDULED
+  DISPATCHED
+  DELIVERED
+}
+
+model Delivery {
+  id            String         @id @default(cuid())
+  bookingId     String         @unique
+  booking       Booking        @relation(fields: [bookingId], references: [id])
+  scheduledDate DateTime
+  address       String
+  status        DeliveryStatus @default(SCHEDULED)
+  deliveredAt   DateTime?
+  createdAt     DateTime       @default(now())
+}
+
+// ─────────────────────────── Stock changes ───────────────────────────
+
+enum StockChangeReason {
+  STOCK_COUNT // physical count / correction
+  RECEIVED // new pieces arrived (factory or purchase)
+  SOLD
+  DAMAGED
+  TRANSFER_IN
+  TRANSFER_OUT
+  OTHER
+}
+
+/// Every manual change to a stock quantity, for accountability.
+/// One physical count of a showroom's stock by the catalog admin. Each item is saved as it is counted,
+/// so a count can be stopped and continued later.
+model StockCount {
+  id          String    @id @default(cuid())
+  branchId    String
+  branch      Branch    @relation(fields: [branchId], references: [id])
+  openKey     String?   @unique // the branch id while the count is open, so a showroom has one open count at a time
+  startedById String
+  startedBy   User      @relation(fields: [startedById], references: [id])
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
+  notCounted  Int? // items left uncounted when it was finished
+
+  items StockCountItem[]
+
+  @@index([branchId, startedAt])
+}
+
+model StockCountItem {
+  id         String         @id @default(cuid())
+  countId    String
+  count      StockCount     @relation(fields: [countId], references: [id], onDelete: Cascade)
+  variantId  String
+  variant    ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  quantity   Int // pieces found
+  adjustment Int            @default(0) // how much this count changed the stock (0 = it was right)
+  countedAt  DateTime       @default(now())
+
+  @@unique([countId, variantId])
+  @@index([variantId])
+}
+
+model StockMovement {
+  id             String            @id @default(cuid())
+  productId      String
+  product        Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId      String
+  variant        ProductVariant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  branchId       String
+  branch         Branch            @relation(fields: [branchId], references: [id])
+  userId         String? // null = done by the website (a customer's order)
+  user           User?             @relation(fields: [userId], references: [id])
+  quantityBefore Int
+  quantityAfter  Int
+  change         Int // after - before
+  reason         StockChangeReason
+  note           String?
+  challanId      String?
+  challan        DeliveryChallan?  @relation(fields: [challanId], references: [id])
+  createdAt      DateTime          @default(now())
+
+  @@index([branchId, createdAt])
+  @@index([variantId, createdAt])
+}
+
+// ─────────────────────────── Branch transfers ───────────────────────────
+
+enum TransferPurpose {
+  SOLD_AT_BRANCH // a customer of the receiving branch bought it
+  STOCK_TRANSFER // moving stock between showrooms
+}
+
+enum ChallanStatus {
+  IN_TRANSIT // left the sending branch; not yet in the receiver's stock
+  RECEIVED // receiver confirmed; added to their stock
+}
+
+/// Delivery challan for moving stock from one branch to another.
+/// Item prices are for the document only — they never change product prices or stock.
+model DeliveryChallan {
+  id            String          @id @default(cuid())
+  challanNo     String          @unique // e.g. DC-2026-00001
+  fromBranchId  String
+  fromBranch    Branch          @relation("ChallanFrom", fields: [fromBranchId], references: [id])
+  toBranchId    String
+  toBranch      Branch          @relation("ChallanTo", fields: [toBranchId], references: [id])
+  purpose       TransferPurpose
+  status        ChallanStatus   @default(IN_TRANSIT)
+  vehicleNo     String
+  driverName    String
+  driverPhone   String?
+  driverDetails String? // licence no. or other details
+  notes         String?
+  createdById   String
+  createdBy     User            @relation("ChallanCreatedBy", fields: [createdById], references: [id])
+  receivedById  String?
+  receivedBy    User?           @relation("ChallanReceivedBy", fields: [receivedById], references: [id])
+  receivedAt    DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  items          DeliveryChallanItem[]
+  stockMovements StockMovement[]
+
+  @@index([fromBranchId, createdAt])
+  @@index([toBranchId, status])
+}
+
+model DeliveryChallanItem {
+  id          String          @id @default(cuid())
+  challanId   String
+  challan     DeliveryChallan @relation(fields: [challanId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product         @relation(fields: [productId], references: [id])
+  variantId   String
+  variant     ProductVariant  @relation(fields: [variantId], references: [id])
+  // Snapshot so the printed challan never changes if the catalog is edited later.
+  productName String
+  colorName   String
+  sku         String
+  quantity    Int
+  unitPrice   Decimal         @db.Decimal(12, 2) // editable after generation; document only
+  sortOrder   Int             @default(0)
+}
+
+// ─────────────────────────── Notifications ───────────────────────────
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String?
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+}
+
+// ─────────────────────────── Attendance ───────────────────────────
+
+/// One working day of one staff member: check-in and check-out, each verified against the showroom's location.
+model Attendance {
+  id               String    @id @default(cuid())
+  userId           String
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branchId         String
+  branch           Branch    @relation(fields: [branchId], references: [id])
+  date             String // "2026-12-07", Indian date
+  checkInAt        DateTime
+  checkInLat       Float
+  checkInLng       Float
+  checkInDistance  Int // metres from the showroom
+  checkInAccuracy  Int // metres, as reported by the phone
+  late             Boolean   @default(false)
+  checkOutAt       DateTime?
+  checkOutLat      Float?
+  checkOutLng      Float?
+  checkOutDistance Int?
+  checkOutAccuracy Int?
+  createdAt        DateTime  @default(now())
+
+  @@unique([userId, date])
+  @@index([branchId, date])
+}
+
+// ─── Customer accounts ───────────────────────────────────────────────────────
+
+/**
+ * A signed-in customer's cart, so it is the same on their phone and computer.
+ */
+model CartItem {
+  id        String         @id @default(cuid())
+  userId    String
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  variantId String
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  qty       Int
+  updatedAt DateTime       @updatedAt
+
+  @@unique([userId, variantId])
+}
+
+/**
+ * Products a signed-in customer opened — their own "Recently viewed" carousel on the home page.
+ */
+model ProductView {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  viewedAt  DateTime @default(now())
+
+  @@unique([userId, productId])
+  @@index([userId, viewedAt])
+}
+
+// ─── Purchases (bills from vendors) ──────────────────────────────────────────
+
+/**
+ * A supplier the shop buys from on credit.
+ */
+model Vendor {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  phone     String?
+  address   String?
+  notes     String?
+  createdAt DateTime @default(now())
+
+  bills    PurchaseBill[]
+  payments VendorPayment[]
+}
+
+/**
+ * A vendor's bill (purchase invoice): the total only, with a photo of the paper bill.
+ */
+model PurchaseBill {
+  id          String    @id @default(cuid())
+  vendorId    String
+  vendor      Vendor    @relation(fields: [vendorId], references: [id])
+  billNo      String // the vendor's bill / invoice number
+  billDate    DateTime  @db.Date
+  dueDate     DateTime? @db.Date // when the credit period ends
+  amount      Decimal   @db.Decimal(12, 2)
+  paid        Decimal   @default(0) @db.Decimal(12, 2) // kept equal to the sum of its allocations
+  branchId    String? // the showroom it's for; empty = factory / head office
+  branch      Branch?   @relation(fields: [branchId], references: [id])
+  note        String?
+  photoUrl    String?
+  createdById String
+  createdBy   User      @relation(fields: [createdById], references: [id])
+  createdAt   DateTime  @default(now())
+
+  allocations VendorPaymentAllocation[]
+
+  @@unique([vendorId, billNo])
+  @@index([billDate])
+}
+
+/**
+ * Money paid to a vendor. Split over their bills (oldest first, or one chosen bill).
+ */
+model VendorPayment {
+  id           String        @id @default(cuid())
+  vendorId     String
+  vendor       Vendor        @relation(fields: [vendorId], references: [id])
+  amount       Decimal       @db.Decimal(12, 2)
+  method       PaymentMethod
+  reference    String?
+  note         String?
+  paidOn       DateTime      @db.Date
+  recordedById String
+  recordedBy   User          @relation(fields: [recordedById], references: [id])
+  createdAt    DateTime      @default(now())
+
+  allocations VendorPaymentAllocation[]
+
+  @@index([paidOn])
+}
+
+model VendorPaymentAllocation {
+  id        String        @id @default(cuid())
+  paymentId String
+  payment   VendorPayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  billId    String
+  bill      PurchaseBill  @relation(fields: [billId], references: [id], onDelete: Cascade)
+  amount    Decimal       @db.Decimal(12, 2)
+}
+
+/// One staff member's weekly allowance, marked paid by the accountant. Days and amount are kept as paid.
+model AllowancePayout {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation("AllowanceStaff", fields: [userId], references: [id])
+  weekStart String // the Sunday the week started, "2026-12-13" (the week ends Saturday, the payday)
+  days      Int // days present that week
+  perDay    Int
+  amount    Int // days x perDay
+  paidAt    DateTime @default(now())
+  paidById  String
+  paidBy    User     @relation("AllowancePaidBy", fields: [paidById], references: [id])
+
+  @@unique([userId, weekStart])
+}
+
+/// A contract labourer, kept by the production supervisor. The weekly allowance is a fixed amount per week,
+/// paid by the accountant on Saturday (see LabourPayout). The accountant can view labours but not edit them.
+model Labour {
+  id              String         @id @default(cuid())
+  name            String
+  phone           String? // optional
+  weeklyAllowance Int // rupees per week
+  active          Boolean        @default(true)
+  endedAt         DateTime? // when they stopped working (no allowance for weeks after)
+  createdAt       DateTime       @default(now())
+  createdById     String
+  createdBy       User           @relation("LabourCreatedBy", fields: [createdById], references: [id])
+  payouts         LabourPayout[]
+  advances        LabourAdvance[]
+  work            LabourWork[]
+}
+
+/// One labourer's week marked paid by the accountant. The amount is kept as paid.
+model LabourPayout {
+  id        String   @id @default(cuid())
+  labourId  String
+  labour    Labour   @relation(fields: [labourId], references: [id])
+  weekStart String // the Sunday the week started, "2026-12-13"
+  amount    Int
+  paidAt    DateTime @default(now())
+  paidById  String
+  paidBy    User     @relation("LabourPaidBy", fields: [paidById], references: [id])
+
+  @@unique([labourId, weekStart])
+}
+
+/// Half-made pieces in the factory, with their own name and photo. Converting them adds the pieces to a normal
+/// product's stock at a showroom (and takes them off here).
+model SemiFinishedItem {
+  id          String             @id @default(cuid())
+  name        String
+  note        String?
+  imageUrl    String?
+  quantity    Int                @default(0)
+  active      Boolean            @default(true)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+  createdById String
+  createdBy   User               @relation("SemiFinishedCreatedBy", fields: [createdById], references: [id])
+  moves       SemiFinishedMove[]
+}
+
+enum SemiMoveKind {
+  ADDED // new pieces made
+  ADJUSTED // corrected or used up
+  CONVERTED // became normal stock
+}
+
+/// Every change to a semi-finished item's count.
+model SemiFinishedMove {
+  id            String           @id @default(cuid())
+  itemId        String
+  item          SemiFinishedItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  kind          SemiMoveKind
+  change        Int // + added, - removed
+  quantityAfter Int
+  note          String?
+  variantId     String? // for CONVERTED: the product colour that received the pieces
+  branchId      String? // ... and the showroom
+  userId        String
+  user          User             @relation("SemiFinishedMovedBy", fields: [userId], references: [id])
+  createdAt     DateTime         @default(now())
+
+  @@index([itemId, createdAt])
+  @@index([createdAt])
+}
+
+/// What a contract labourer is paid per piece made, set by the production supervisor: one amount for a whole
+/// category (productId empty), or for one model (a product) which overrides its category's amount.
+model PieceRate {
+  id         String   @id @default(cuid())
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  productId  String?
+  product    Product? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  amount     Int // rupees per piece
+  updatedAt  DateTime @updatedAt
+  createdAt  DateTime @default(now())
+
+  @@index([categoryId])
+  @@index([productId])
+}
+
+/// The production store's consumables: screws, fevicol, thinner, paints... counted in their own unit.
+model ConsumableItem {
+  id           String           @id @default(cuid())
+  name         String
+  unit         String           @default("pcs") // pcs, kg, litre, tin, box...
+  quantity     Decimal          @default(0) @db.Decimal(12, 2)
+  reorderLevel Decimal?         @db.Decimal(12, 2) // shown as "low" at or below this
+  note         String?
+  active       Boolean          @default(true)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  createdById  String
+  createdBy    User             @relation("ConsumableCreatedBy", fields: [createdById], references: [id])
+  moves        ConsumableMove[]
+}
+
+enum ConsumableMoveKind {
+  RECEIVED // bought / brought in
+  USED // taken for work
+  ADJUSTED // counted again, corrected
+}
+
+/// Every change to a consumable's count.
+model ConsumableMove {
+  id            String             @id @default(cuid())
+  itemId        String
+  item          ConsumableItem     @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  kind          ConsumableMoveKind
+  change        Decimal            @db.Decimal(12, 2)
+  quantityAfter Decimal            @db.Decimal(12, 2)
+  note          String?
+  userId        String
+  user          User               @relation("ConsumableMovedBy", fields: [userId], references: [id])
+  createdAt     DateTime           @default(now())
+
+  @@index([itemId, createdAt])
+}
+
+/// Money a labourer was given ahead of his pay, on a date. It is taken off his piece-rate earnings in the month's
+/// statement; if it is more than he earned, the rest carries into the next month.
+model LabourAdvance {
+  id          String   @id @default(cuid())
+  labourId    String
+  labour      Labour   @relation(fields: [labourId], references: [id], onDelete: Cascade)
+  amount      Int
+  date        String // the day it was given, "2026-12-18" (Indian time)
+  note        String?
+  createdAt   DateTime @default(now())
+  createdById String
+  createdBy   User     @relation("LabourAdvanceBy", fields: [createdById], references: [id])
+
+  @@index([labourId, date])
+}
+
+/// Pieces a labourer completed on a date. The piece rate (the model's own, else its category's) is copied in when the
+/// entry is made, so the earnings never change if the rates are edited later.
+model LabourWork {
+  id          String   @id @default(cuid())
+  labourId    String
+  labour      Labour   @relation(fields: [labourId], references: [id], onDelete: Cascade)
+  productId   String? // the model, for reference
+  description String // "Kutchi cot" (kept even if the product changes)
+  pieces      Int
+  rate        Int // rupees per piece, as it was when entered
+  amount      Int // pieces x rate
+  date        String // the day it was completed, "2026-12-18"
+  note        String?
+  createdAt   DateTime @default(now())
+  createdById String
+  createdBy   User     @relation("LabourWorkBy", fields: [createdById], references: [id])
+
+  @@index([labourId, date])
+}
